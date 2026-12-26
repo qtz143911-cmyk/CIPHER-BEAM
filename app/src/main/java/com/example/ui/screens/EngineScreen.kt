@@ -218,11 +218,11 @@ fun EngineScreen(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(64, 128, 256, 512).forEach { kb ->
+                    listOf(256, 512, 1024, 2048).forEach { kb ->
                         FilterChip(
                             selected = preferences.chunkSizeKb == kb,
                             onClick = { onSelectChunkSizeKb(kb) },
-                            label = { Text("$kb KB") },
+                            label = { Text(if (kb >= 1024) "${kb / 1024} MB" else "$kb KB") },
                             modifier = Modifier.height(48.dp)
                         )
                     }
@@ -240,11 +240,11 @@ fun EngineScreen(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    listOf(256, 512, 1024).forEach { kb ->
+                    listOf(1024, 2048, 4096, 8192).forEach { kb ->
                         FilterChip(
                             selected = preferences.socketBufferKb == kb,
                             onClick = { onSelectSocketBufferKb(kb) },
-                            label = { Text(if (kb >= 1024) "1 MB" else "$kb KB") },
+                            label = { Text("${kb / 1024} MB") },
                             modifier = Modifier.height(48.dp)
                         )
                     }

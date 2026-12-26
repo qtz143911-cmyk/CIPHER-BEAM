@@ -24,6 +24,7 @@ class PreferencesRepository(private val context: Context) {
         val SPEED_UNIT = stringPreferencesKey("speed_unit")
         val CHUNK_SIZE_KB = intPreferencesKey("chunk_size_kb")
         val SOCKET_BUFFER_KB = intPreferencesKey("socket_buffer_kb")
+        val PARALLEL_LANES = intPreferencesKey("parallel_lanes")
         val AUTO_ACCEPT = booleanPreferencesKey("auto_accept")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
     }
@@ -31,14 +32,15 @@ class PreferencesRepository(private val context: Context) {
     private val defaultName: String = Build.MODEL?.takeIf { it.isNotBlank() }?.take(24) ?: "Android Device"
 
     val preferencesFlow: Flow<EnginePreferences> = context.enginePrefsDataStore.data.map { prefs ->
-        val unitName = prefs[Keys.SPEED_UNIT] ?: SpeedUnit.KB_PER_SEC.name
-        val speedUnit = SpeedUnit.entries.firstOrNull { it.name == unitName } ?: SpeedUnit.KB_PER_SEC
+        val unitName = prefs[Keys.SPEED_UNIT] ?: SpeedUnit.MB_PER_SEC.name
+        val speedUnit = SpeedUnit.entries.firstOrNull { it.name == unitName } ?: SpeedUnit.MB_PER_SEC
         EnginePreferences(
             deviceName = prefs[Keys.DEVICE_NAME] ?: defaultName,
             listenPort = prefs[Keys.LISTEN_PORT] ?: 42880,
             speedUnit = speedUnit,
-            chunkSizeKb = prefs[Keys.CHUNK_SIZE_KB] ?: 128,
-            socketBufferKb = prefs[Keys.SOCKET_BUFFER_KB] ?: 512,
+            chunkSizeKb = prefs[Keys.CHUNK_SIZE_KB] ?: 1024,
+            socketBufferKb = prefs[Keys.SOCKET_BUFFER_KB] ?: 4096,
+            parallelLanes = prefs[Keys.PARALLEL_LANES] ?: 4,
             autoAcceptTransfers = prefs[Keys.AUTO_ACCEPT] ?: false,
             darkThemeEnabled = prefs[Keys.DARK_THEME] ?: true
         )
@@ -59,11 +61,15 @@ class PreferencesRepository(private val context: Context) {
     }
 
     suspend fun updateChunkSizeKb(chunkKb: Int) {
-        context.enginePrefsDataStore.edit { it[Keys.CHUNK_SIZE_KB] = chunkKb.coerceIn(32, 512) }
+        context.enginePrefsDataStore.edit { it[Keys.CHUNK_SIZE_KB] = chunkKb.coerceIn(64, 2048) }
     }
 
     suspend fun updateSocketBufferKb(bufferKb: Int) {
-        context.enginePrefsDataStore.edit { it[Keys.SOCKET_BUFFER_KB] = bufferKb.coerceIn(64, 1024) }
+        context.enginePrefsDataStore.edit { it[Keys.SOCKET_BUFFER_KB] = bufferKb.coerceIn(256, 8192) }
+    }
+
+    suspend fun updateParallelLanes(lanes: Int) {
+        context.enginePrefsDataStore.edit { it[Keys.PARALLEL_LANES] = lanes.coerceIn(1, 8) }
     }
 
     suspend fun updateAutoAccept(enabled: Boolean) {

@@ -85,4 +85,43 @@ class CryptoAndTelemetryTest {
         assertEquals("01:05", TransferTelemetryFormatter.formatEta(65L))
         assertEquals("12s", TransferTelemetryFormatter.formatEta(12L))
     }
+
+    @Test
+    fun zeroAllocAndLaneCipher_roundTripWorksAcrossIndependentLanes() {
+        val salt = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        val initiator = EphemeralKeyExchange()
+        val responder = EphemeralKeyExchange()
+        val txParent = initiator.deriveSessionCipher(responder.publicKeyBase64, true, salt)
+        val rxParent = responder.deriveSessionCipher(initiator.publicKeyBase64, false, salt)
+
+        assertEquals(txParent.deriveLaneAuthTokenHex(), rxParent.deriveLaneAuthTokenHex())
+
+        val payload = ByteArray(64 * 1024).also { SecureRandom().nextBytes(it) }
+        val wireBuf = ByteArray(TransferProtocol.FRAME_HEADER_BYTES + payload.size + TransferProtocol.GCM_TAG_BYTES)
+        val plainOut = ByteArray(payload.size)
+
+        for (lane in 0 until 4) {
+            val txLane = txParent.deriveLaneCipher(lane)
+            val rxLane = rxParent.deriveLaneCipher(lane)
+            val (seq, cipherLen) = txLane.encryptFrameInto(
+                frameType = TransferProtocol.FrameType.FILE_CHUNK_STRIPED,
+                plaintext = payload,
+                plainOffset = 0,
+                plainLength = payload.size,
+                outBuffer = wireBuf,
+                outOffset = TransferProtocol.FRAME_HEADER_BYTES
+            )
+            val plainLen = rxLane.decryptFrameInto(
+                frameType = TransferProtocol.FrameType.FILE_CHUNK_STRIPED,
+                sequence = seq,
+                ciphertext = wireBuf,
+                cipherOffset = TransferProtocol.FRAME_HEADER_BYTES,
+                cipherLength = cipherLen,
+                outBuffer = plainOut,
+                outOffset = 0
+            )
+            assertEquals(payload.size, plainLen)
+            assertArrayEquals(payload, plainOut)
+        }
+    }
 }

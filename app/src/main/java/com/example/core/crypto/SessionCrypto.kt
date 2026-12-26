@@ -20,6 +20,11 @@ import javax.crypto.spec.SecretKeySpec
  *
  * Nonce construction: 4-byte direction-scoped base prefix + 8-byte monotonic
  * frame sequence number (96-bit GCM IV). Zero nonce reuse per session key.
+ *
+ * Optimized for high-throughput bulk streaming:
+ * - Zero-allocation reusable nonce/AAD buffers
+ * - In-place Cipher.doFinal(..., outBuffer, outOffset) fast path
+ * - Independent HKDF-derived keys per parallel TCP data lane
  */
 class EphemeralKeyExchange {
     private val keyPair: KeyPair = KeyPairGenerator.getInstance("EC").apply {
@@ -66,7 +71,9 @@ class EphemeralKeyExchange {
             decryptKey = SecretKeySpec(decryptKey, "AES"),
             encryptIvPrefix = encryptPrefix,
             decryptIvPrefix = decryptPrefix,
-            verificationCode = sasCode
+            verificationCode = sasCode,
+            sessionPrk = prk,
+            isInitiator = isInitiator
         )
     }
 
@@ -104,32 +111,34 @@ class EphemeralKeyExchange {
         return a.size - b.size
     }
 
-    private fun hkdfExtract(salt: ByteArray, ikm: ByteArray): ByteArray {
-        val mac = Mac.getInstance("HmacSHA256")
-        val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
-        mac.init(SecretKeySpec(actualSalt, "HmacSHA256"))
-        return mac.doFinal(ikm)
-    }
-
-    private fun hkdfExpand(prk: ByteArray, info: ByteArray, outputLength: Int): ByteArray {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(prk, "HmacSHA256"))
-        val out = ByteArray(outputLength)
-        var t = ByteArray(0)
-        var offset = 0
-        var counter = 1
-        while (offset < outputLength) {
-            mac.reset()
-            mac.update(t)
-            mac.update(info)
-            mac.update(counter.toByte())
-            t = mac.doFinal()
-            val copyLen = minOf(t.size, outputLength - offset)
-            System.arraycopy(t, 0, out, offset, copyLen)
-            offset += copyLen
-            counter++
+    companion object {
+        fun hkdfExtract(salt: ByteArray, ikm: ByteArray): ByteArray {
+            val mac = Mac.getInstance("HmacSHA256")
+            val actualSalt = if (salt.isEmpty()) ByteArray(32) else salt
+            mac.init(SecretKeySpec(actualSalt, "HmacSHA256"))
+            return mac.doFinal(ikm)
         }
-        return out
+
+        fun hkdfExpand(prk: ByteArray, info: ByteArray, outputLength: Int): ByteArray {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(prk, "HmacSHA256"))
+            val out = ByteArray(outputLength)
+            var t = ByteArray(0)
+            var offset = 0
+            var counter = 1
+            while (offset < outputLength) {
+                mac.reset()
+                mac.update(t)
+                mac.update(info)
+                mac.update(counter.toByte())
+                t = mac.doFinal()
+                val copyLen = minOf(t.size, outputLength - offset)
+                System.arraycopy(t, 0, out, offset, copyLen)
+                offset += copyLen
+                counter++
+            }
+            return out
+        }
     }
 }
 
@@ -138,25 +147,92 @@ class SessionCipher(
     private val decryptKey: SecretKeySpec,
     private val encryptIvPrefix: ByteArray,
     private val decryptIvPrefix: ByteArray,
-    val verificationCode: String
+    val verificationCode: String,
+    private val sessionPrk: ByteArray = ByteArray(0),
+    private val isInitiator: Boolean = true
 ) {
     private val encryptCipher = Cipher.getInstance("AES/GCM/NoPadding")
     private val decryptCipher = Cipher.getInstance("AES/GCM/NoPadding")
     private var txSequence = 0L
     private var rxExpectedSequence = 0L
 
+    // Pre-allocated scratch buffers eliminate per-frame heap allocations on the hot path.
+    private val txNonce = ByteArray(12).also { System.arraycopy(encryptIvPrefix, 0, it, 0, 4) }
+    private val rxNonce = ByteArray(12).also { System.arraycopy(decryptIvPrefix, 0, it, 0, 4) }
+    private val txAad = ByteArray(13)
+    private val rxAad = ByteArray(13)
+
     val cipherSuiteLabel: String = "ECDH P-256 · HKDF-SHA256 · AES-256-GCM"
+
+    /**
+     * Derives an independent AES-256-GCM cipher for a parallel TCP data lane.
+     * Each lane gets a unique key and IV prefix from the session PRK so lanes run
+     * concurrently with zero lock contention and zero nonce reuse.
+     */
+    fun deriveLaneCipher(laneIndex: Int): SessionCipher {
+        require(sessionPrk.isNotEmpty()) { "Session PRK unavailable for lane derivation" }
+        val c2sKey = EphemeralKeyExchange.hkdfExpand(sessionPrk, "cbm2-lane-$laneIndex-c2s-key".toByteArray(), 32)
+        val s2cKey = EphemeralKeyExchange.hkdfExpand(sessionPrk, "cbm2-lane-$laneIndex-s2c-key".toByteArray(), 32)
+        val c2sIv = EphemeralKeyExchange.hkdfExpand(sessionPrk, "cbm2-lane-$laneIndex-c2s-iv".toByteArray(), 4)
+        val s2cIv = EphemeralKeyExchange.hkdfExpand(sessionPrk, "cbm2-lane-$laneIndex-s2c-iv".toByteArray(), 4)
+
+        return SessionCipher(
+            encryptKey = SecretKeySpec(if (isInitiator) c2sKey else s2cKey, "AES"),
+            decryptKey = SecretKeySpec(if (isInitiator) s2cKey else c2sKey, "AES"),
+            encryptIvPrefix = if (isInitiator) c2sIv else s2cIv,
+            decryptIvPrefix = if (isInitiator) s2cIv else c2sIv,
+            verificationCode = verificationCode,
+            sessionPrk = sessionPrk,
+            isInitiator = isInitiator
+        )
+    }
+
+    /**
+     * Derives a 16-byte authentication token used by parallel TCP data lanes to prove
+     * they belong to the authenticated parent session.
+     */
+    fun deriveLaneAuthTokenHex(): String {
+        require(sessionPrk.isNotEmpty()) { "Session PRK unavailable" }
+        return EphemeralKeyExchange.hkdfExpand(sessionPrk, "cbm2-lane-auth-token".toByteArray(), 16).toHexString()
+    }
 
     @Synchronized
     fun encryptFrame(frameType: Byte, plaintext: ByteArray, length: Int = plaintext.size): EncryptedFrame {
         val seq = txSequence++
-        val nonce = buildNonce(encryptIvPrefix, seq)
-        val aad = buildAad(frameType, seq, length)
+        writeLongBE(txNonce, 4, seq)
+        txAad[0] = frameType
+        writeLongBE(txAad, 1, seq)
+        writeIntBE(txAad, 9, length)
 
-        encryptCipher.init(Cipher.ENCRYPT_MODE, encryptKey, GCMParameterSpec(128, nonce))
-        encryptCipher.updateAAD(aad)
+        encryptCipher.init(Cipher.ENCRYPT_MODE, encryptKey, GCMParameterSpec(128, txNonce))
+        encryptCipher.updateAAD(txAad)
         val ciphertext = encryptCipher.doFinal(plaintext, 0, length)
         return EncryptedFrame(frameType = frameType, sequence = seq, ciphertext = ciphertext)
+    }
+
+    /**
+     * Zero-allocation in-place encrypt directly into caller-owned [outBuffer] at [outOffset].
+     * Returns (sequenceNumber, ciphertextLengthIncludingTag).
+     */
+    @Synchronized
+    fun encryptFrameInto(
+        frameType: Byte,
+        plaintext: ByteArray,
+        plainOffset: Int,
+        plainLength: Int,
+        outBuffer: ByteArray,
+        outOffset: Int
+    ): Pair<Long, Int> {
+        val seq = txSequence++
+        writeLongBE(txNonce, 4, seq)
+        txAad[0] = frameType
+        writeLongBE(txAad, 1, seq)
+        writeIntBE(txAad, 9, plainLength)
+
+        encryptCipher.init(Cipher.ENCRYPT_MODE, encryptKey, GCMParameterSpec(128, txNonce))
+        encryptCipher.updateAAD(txAad)
+        val cipherLen = encryptCipher.doFinal(plaintext, plainOffset, plainLength, outBuffer, outOffset)
+        return seq to cipherLen
     }
 
     @Synchronized
@@ -165,30 +241,64 @@ class SessionCipher(
             throw SecurityException("Frame sequence mismatch: expected $rxExpectedSequence, got $sequence")
         }
         rxExpectedSequence++
-        val nonce = buildNonce(decryptIvPrefix, sequence)
-        // Expected plaintext length equals ciphertext length minus 16-byte GCM authentication tag
+        writeLongBE(rxNonce, 4, sequence)
         val expectedPlainLen = ciphertext.size - 16
         require(expectedPlainLen >= 0) { "Invalid encrypted frame payload size" }
-        val aad = buildAad(frameType, sequence, expectedPlainLen)
+        rxAad[0] = frameType
+        writeLongBE(rxAad, 1, sequence)
+        writeIntBE(rxAad, 9, expectedPlainLen)
 
-        decryptCipher.init(Cipher.DECRYPT_MODE, decryptKey, GCMParameterSpec(128, nonce))
-        decryptCipher.updateAAD(aad)
+        decryptCipher.init(Cipher.DECRYPT_MODE, decryptKey, GCMParameterSpec(128, rxNonce))
+        decryptCipher.updateAAD(rxAad)
         return decryptCipher.doFinal(ciphertext)
     }
 
-    private fun buildNonce(prefix: ByteArray, sequence: Long): ByteArray {
-        val buffer = ByteBuffer.allocate(12)
-        buffer.put(prefix, 0, 4)
-        buffer.putLong(sequence)
-        return buffer.array()
+    /**
+     * Zero-allocation in-place decrypt directly into caller-owned [outBuffer] at [outOffset].
+     * Returns plaintext length written to [outBuffer].
+     */
+    @Synchronized
+    fun decryptFrameInto(
+        frameType: Byte,
+        sequence: Long,
+        ciphertext: ByteArray,
+        cipherOffset: Int,
+        cipherLength: Int,
+        outBuffer: ByteArray,
+        outOffset: Int
+    ): Int {
+        if (sequence != rxExpectedSequence) {
+            throw SecurityException("Frame sequence mismatch: expected $rxExpectedSequence, got $sequence")
+        }
+        rxExpectedSequence++
+        writeLongBE(rxNonce, 4, sequence)
+        val expectedPlainLen = cipherLength - 16
+        require(expectedPlainLen >= 0) { "Invalid encrypted frame payload size" }
+        rxAad[0] = frameType
+        writeLongBE(rxAad, 1, sequence)
+        writeIntBE(rxAad, 9, expectedPlainLen)
+
+        decryptCipher.init(Cipher.DECRYPT_MODE, decryptKey, GCMParameterSpec(128, rxNonce))
+        decryptCipher.updateAAD(rxAad)
+        return decryptCipher.doFinal(ciphertext, cipherOffset, cipherLength, outBuffer, outOffset)
     }
 
-    private fun buildAad(frameType: Byte, sequence: Long, plainLength: Int): ByteArray {
-        val buffer = ByteBuffer.allocate(13)
-        buffer.put(frameType)
-        buffer.putLong(sequence)
-        buffer.putInt(plainLength)
-        return buffer.array()
+    private fun writeLongBE(dst: ByteArray, offset: Int, value: Long) {
+        dst[offset] = (value ushr 56).toByte()
+        dst[offset + 1] = (value ushr 48).toByte()
+        dst[offset + 2] = (value ushr 40).toByte()
+        dst[offset + 3] = (value ushr 32).toByte()
+        dst[offset + 4] = (value ushr 24).toByte()
+        dst[offset + 5] = (value ushr 16).toByte()
+        dst[offset + 6] = (value ushr 8).toByte()
+        dst[offset + 7] = value.toByte()
+    }
+
+    private fun writeIntBE(dst: ByteArray, offset: Int, value: Int) {
+        dst[offset] = (value ushr 24).toByte()
+        dst[offset + 1] = (value ushr 16).toByte()
+        dst[offset + 2] = (value ushr 8).toByte()
+        dst[offset + 3] = value.toByte()
     }
 }
 

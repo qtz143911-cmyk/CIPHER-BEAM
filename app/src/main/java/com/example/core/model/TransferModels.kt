@@ -139,9 +139,10 @@ data class ActiveTransferState(
 data class EnginePreferences(
     val deviceName: String = "Android Device",
     val listenPort: Int = 42880,
-    val speedUnit: SpeedUnit = SpeedUnit.KB_PER_SEC,
-    val chunkSizeKb: Int = 128,
-    val socketBufferKb: Int = 512,
+    val speedUnit: SpeedUnit = SpeedUnit.MB_PER_SEC,
+    val chunkSizeKb: Int = 1024,
+    val socketBufferKb: Int = 4096,
+    val parallelLanes: Int = 4,
     val autoAcceptTransfers: Boolean = false,
     val darkThemeEnabled: Boolean = true
 )
