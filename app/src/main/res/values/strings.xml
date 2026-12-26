@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">CipherBeam</string>
+    <string name="nav_transfer">Transfer</string>
+    <string name="nav_history">History</string>
+    <string name="nav_engine">Engine</string>
+    <string name="action_send_files">Send Files</string>
+    <string name="action_send_media">Media</string>
+    <string name="action_loopback_test">Loopback Test</string>
+    <string name="action_connect_ip">Connect IP</string>
+    <string name="action_accept">Accept</string>
+    <string name="action_decline">Decline</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_rescan">Rescan</string>
+    <string name="action_clear_history">Clear All</string>
+    <string name="cd_app_logo">CipherBeam encrypted transfer icon</string>
+    <string name="cd_hero_banner">Encrypted peer-to-peer Wi-Fi beam illustration</string>
+    <string name="cd_empty_radar">Scanning Wi-Fi network for nearby devices</string>
+    <string name="cd_security_verified">End-to-end encryption verified</string>
+    <string name="cd_toggle_receiver">Toggle receiver listening state</string>
+    <string name="cd_copy_ip">Copy device address</string>
+    <string name="cd_delete_record">Delete transfer record</string>
+    <string name="cd_open_file">Open received file</string>
+</resources>

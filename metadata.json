@@ -1,0 +1,6 @@
+{
+  "name": "CipherBeam",
+  "description": "Fast end-to-end encrypted peer-to-peer Wi-Fi file transfer with live speed, ETA, and native Rust/C++ engine hooks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

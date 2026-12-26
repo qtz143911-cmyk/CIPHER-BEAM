@@ -1,0 +1,40 @@
+package com.example
+
+import android.app.Application
+import com.example.core.engine.KotlinLanTransferEngine
+import com.example.core.engine.TransferEngine
+import com.example.data.local.AppDatabase
+import com.example.data.repository.PreferencesRepository
+import com.example.data.repository.TransferHistoryRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+class CipherBeamApp : Application() {
+    val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    lateinit var database: AppDatabase
+        private set
+    lateinit var historyRepository: TransferHistoryRepository
+        private set
+    lateinit var preferencesRepository: PreferencesRepository
+        private set
+    lateinit var transferEngine: TransferEngine
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        database = AppDatabase.getInstance(this)
+        historyRepository = TransferHistoryRepository(database.transferHistoryDao())
+        preferencesRepository = PreferencesRepository(this)
+        transferEngine = KotlinLanTransferEngine(
+            context = this,
+            onRecordCompleted = { record ->
+                appScope.launch {
+                    historyRepository.saveRecord(record)
+                }
+            }
+        )
+    }
+}
