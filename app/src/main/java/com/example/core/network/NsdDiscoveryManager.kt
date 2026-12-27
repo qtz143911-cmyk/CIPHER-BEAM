@@ -91,7 +91,9 @@ class NsdDiscoveryManager(private val context: Context) {
                 }
             }
             val preferred = candidates.firstOrNull { (name, _) ->
-                name.startsWith("wlan") || name.startsWith("wifi") || name.startsWith("ap") || name.startsWith("swlan")
+                name.startsWith("p2p")
+            } ?: candidates.firstOrNull { (name, _) ->
+                name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("wlan") || name.startsWith("wifi")
             } ?: candidates.firstOrNull { (name, _) ->
                 name.startsWith("eth") || name.startsWith("rndis")
             } ?: candidates.firstOrNull()
@@ -431,6 +433,10 @@ class NsdDiscoveryManager(private val context: Context) {
             } catch (_: Exception) {
             }
         }
+    }
+
+    fun addDirectPeer(peer: PeerDevice) {
+        upsertPeer(peer)
     }
 
     private fun upsertPeer(peer: PeerDevice) {

@@ -110,6 +110,7 @@ fun TransferScreen(
     onDismissTransfer: () -> Unit,
     onOpenFile: (String, String?) -> Unit,
     onShowMessage: (String) -> Unit,
+    wifiDirectSlot: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val clipboardManager = LocalClipboardManager.current
@@ -309,6 +310,12 @@ fun TransferScreen(
                     onClearAll = onClearQueuedFiles,
                     onConnectManual = { showManualDialog = true }
                 )
+            }
+        }
+
+        if (wifiDirectSlot != null) {
+            item(key = "wifi_direct_card") {
+                wifiDirectSlot()
             }
         }
 
