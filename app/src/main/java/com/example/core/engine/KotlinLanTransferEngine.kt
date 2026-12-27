@@ -5,6 +5,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
 import android.util.Log
+import com.example.core.crypto.CryptoSuite
 import com.example.core.crypto.EphemeralKeyExchange
 import com.example.core.crypto.IntegrityDigest
 import com.example.core.crypto.SessionCipher
@@ -20,6 +21,7 @@ import com.example.core.model.TransferStatus
 import com.example.core.network.NsdDiscoveryManager
 import com.example.core.protocol.TransferProtocol
 import com.example.core.storage.FileStorageHelper
+import com.example.core.storage.ResumeCheckpoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -85,6 +87,8 @@ private class ActiveReceiveSession(
     val totalBytesTransferred: AtomicLong = AtomicLong(0L),
     @Volatile var currentFileChannel: FileChannel? = null,
     @Volatile var currentFileBytes: AtomicLong = AtomicLong(0L),
+    @Volatile var currentCheckpoint: ResumeCheckpoint? = null,
+    val checkpointChunkCounter: AtomicLong = AtomicLong(0L),
     @Volatile var fileReadySignal: CompletableDeferred<Boolean> = CompletableDeferred(),
     val laneFinishedSignal: ConcurrentHashMap<Int, CompletableDeferred<Boolean>> = ConcurrentHashMap()
 ) {
@@ -98,14 +102,25 @@ private class ActiveReceiveSession(
         activeLaneSockets.remove(laneIndex)
     }
 
-    fun prepareFile(channel: FileChannel?) {
+    fun prepareFile(channel: FileChannel?, checkpoint: ResumeCheckpoint? = null) {
         currentFileChannel = channel
+        currentCheckpoint = checkpoint
         currentFileBytes = AtomicLong(0L)
+        checkpointChunkCounter.set(0L)
         laneFinishedSignal.clear()
         for (i in 0 until expectedLanes) {
             laneFinishedSignal[i] = CompletableDeferred()
         }
         fileReadySignal.complete(true)
+    }
+
+    fun recordChunkSaved(fileOffset: Long, dataLen: Int) {
+        val cp = currentCheckpoint ?: return
+        cp.markChunkCompleted(fileOffset, dataLen)
+        val count = checkpointChunkCounter.incrementAndGet()
+        if (count % 16L == 0L) {
+            cp.save()
+        }
     }
 
     fun resetFileReady() {
@@ -475,7 +490,7 @@ class KotlinLanTransferEngine(
             _activeTransfer.update {
                 it.copy(
                     status = TransferStatus.HANDSHAKING,
-                    statusMessage = "Negotiating ECDH P-256 keys..."
+                    statusMessage = "Negotiating E2EE session keys..."
                 )
             }
             val keyExchange = EphemeralKeyExchange()
@@ -483,6 +498,7 @@ class KotlinLanTransferEngine(
             val clientHello = JSONObject()
                 .put("version", TransferProtocol.PROTOCOL_VERSION)
                 .put("deviceName", preferences.deviceName)
+                .put("crypto", keyExchange.suite.wireId)
                 .put("pubKey", keyExchange.publicKeyBase64)
                 .put("salt", android.util.Base64.encodeToString(salt, android.util.Base64.NO_WRAP))
                 .put("loopback", isLoopback)
@@ -508,8 +524,13 @@ class KotlinLanTransferEngine(
             } else {
                 1
             }
+            val baseSuite = if (cipher.suite == CryptoSuite.X25519_CHACHA20_POLY1305) {
+                "X25519 · ChaCha20-Poly1305"
+            } else {
+                "AES-256-GCM"
+            }
             cipherSuite = if (negotiatedLanes > 1) {
-                "AES-256-GCM · ${negotiatedLanes}x Turbo Lanes"
+                "$baseSuite · ${negotiatedLanes}x Turbo Lanes"
             } else {
                 cipher.cipherSuiteLabel
             }
@@ -542,6 +563,7 @@ class KotlinLanTransferEngine(
                 val reason = decisionJson.optString("reason", "Transfer declined by peer.")
                 throw IOException(reason)
             }
+            val resumeOffsetsJson = decisionJson.optJSONObject("resumeOffsets")
 
             // 3. Stream encrypted file chunks (multi-lane turbo or zero-alloc single lane)
             val transferStart = System.currentTimeMillis()
@@ -601,12 +623,17 @@ class KotlinLanTransferEngine(
                     if (cancelRequested.get()) throw CancellationException("Cancelled")
 
                     val useTurboLanes = negotiatedLanes > 1 && outgoingFile.sizeBytes >= 4L * 1024 * 1024
+                    val resumeKey = ResumeCheckpoint.keyFor(outgoingFile.name, outgoingFile.sizeBytes)
+                    val resumeOffset = if (!isLoopback) {
+                        (resumeOffsetsJson?.optLong(resumeKey, 0L) ?: 0L).coerceIn(0L, outgoingFile.sizeBytes)
+                    } else 0L
                     val headerJson = JSONObject()
                         .put("id", outgoingFile.id)
                         .put("name", outgoingFile.name)
                         .put("size", outgoingFile.sizeBytes)
                         .put("mime", outgoingFile.mimeType)
                         .put("chunkSize", chunkSize)
+                        .put("resumeOffset", resumeOffset)
                         .put("lanes", if (useTurboLanes) negotiatedLanes else 1)
                     TransferProtocol.writeEncryptedJson(output, cipher, TransferProtocol.FrameType.FILE_HEADER, headerJson)
 
@@ -615,17 +642,20 @@ class KotlinLanTransferEngine(
                             status = TransferStatus.TRANSFERRING,
                             currentFileIndex = index + 1,
                             currentFileName = outgoingFile.name,
-                            fileBytesTransferred = 0L,
+                            fileBytesTransferred = resumeOffset,
                             fileTotalBytes = outgoingFile.sizeBytes,
-                            statusMessage = if (useTurboLanes) {
-                                "Turbo beaming (${negotiatedLanes} lanes) ${outgoingFile.name}..."
-                            } else {
-                                "Encrypting & beaming ${outgoingFile.name}..."
+                            statusMessage = when {
+                                useTurboLanes && resumeOffset > 0L -> "Resuming (${negotiatedLanes} lanes) from ${resumeOffset / (1024 * 1024)} MB..."
+                                useTurboLanes -> "Turbo beaming (${negotiatedLanes} lanes) ${outgoingFile.name}..."
+                                else -> "Encrypting & beaming ${outgoingFile.name}..."
                             }
                         )
                     }
 
                     if (useTurboLanes) {
+                        if (resumeOffset > 0L) {
+                            totalSentAtomic.addAndGet(resumeOffset)
+                        }
                         sendFileMultiLane(
                             peer = peer,
                             sessionId = sessionId,
@@ -635,6 +665,7 @@ class KotlinLanTransferEngine(
                             lanes = negotiatedLanes,
                             chunkSize = chunkSize,
                             bufferBytes = bufferBytes,
+                            startOffset = resumeOffset,
                             totalSentAtomic = totalSentAtomic
                         )
                         lastShaPrefix = "GCM-128-AUTH"
@@ -803,9 +834,10 @@ class KotlinLanTransferEngine(
         lanes: Int,
         chunkSize: Int,
         bufferBytes: Int,
+        startOffset: Long = 0L,
         totalSentAtomic: AtomicLong
     ) = coroutineScope {
-        val nextOffset = AtomicLong(0L)
+        val nextOffset = AtomicLong(startOffset)
         val totalSize = outgoingFile.sizeBytes
         val syntheticPattern = if (outgoingFile.syntheticBytes != null) {
             ByteArray(chunkSize).also { secureRandom.nextBytes(it) }
@@ -1122,6 +1154,7 @@ class KotlinLanTransferEngine(
                                 writeByteBuf.limit(TransferProtocol.STRIPE_OFFSET_BYTES + dataLen)
                                 written += channel.write(writeByteBuf, fileOffset + written)
                             }
+                            session.recordChunkSaved(fileOffset, dataLen)
                         }
                         session.currentFileBytes.addAndGet(dataLen.toLong())
                         session.totalBytesTransferred.addAndGet(dataLen.toLong())
@@ -1181,13 +1214,23 @@ class KotlinLanTransferEngine(
                 (remoteIp == "127.0.0.1" || remoteIp == "::1")
             val clientLanes = clientHello.optInt("parallelLanes", 1)
             val negotiatedLanes = minOf(clientLanes, preferences.parallelLanes).coerceIn(1, 8)
+            val clientCrypto = CryptoSuite.fromWireId(clientHello.optString("crypto", null))
+            val chosenSuite = if (
+                clientCrypto == CryptoSuite.X25519_CHACHA20_POLY1305 &&
+                NativeBridgeStub.isNativeLibraryLoaded
+            ) {
+                CryptoSuite.X25519_CHACHA20_POLY1305
+            } else {
+                CryptoSuite.AES_256_GCM
+            }
             val clientPubKey = clientHello.getString("pubKey")
             val salt = android.util.Base64.decode(clientHello.getString("salt"), android.util.Base64.NO_WRAP)
 
-            val keyExchange = EphemeralKeyExchange()
+            val keyExchange = EphemeralKeyExchange(chosenSuite)
             val serverHello = JSONObject()
                 .put("version", TransferProtocol.PROTOCOL_VERSION)
                 .put("deviceName", preferences.deviceName)
+                .put("crypto", chosenSuite.wireId)
                 .put("pubKey", keyExchange.publicKeyBase64)
                 .put("parallelLanes", negotiatedLanes)
             TransferProtocol.writePlainHandshake(output, TransferProtocol.FrameType.SERVER_HELLO, serverHello)
@@ -1198,8 +1241,13 @@ class KotlinLanTransferEngine(
                 sessionSalt = salt
             )
             verificationCode = cipher.verificationCode
+            val baseSuite = if (chosenSuite == CryptoSuite.X25519_CHACHA20_POLY1305) {
+                "X25519 · ChaCha20-Poly1305"
+            } else {
+                "AES-256-GCM"
+            }
             cipherSuite = if (negotiatedLanes > 1) {
-                "AES-256-GCM · ${negotiatedLanes}x Turbo Lanes"
+                "$baseSuite · ${negotiatedLanes}x Turbo Lanes"
             } else {
                 cipher.cipherSuiteLabel
             }
@@ -1244,6 +1292,23 @@ class KotlinLanTransferEngine(
                 return
             }
 
+            val receiveDir = FileStorageHelper.getReceiveDirectory(context)
+            val resumeOffsetsJson = JSONObject()
+            if (!isLoopbackConnection) {
+                for (f in files) {
+                    val cp = ResumeCheckpoint.loadIfMatching(
+                        receiveDir = receiveDir,
+                        fileName = f.name,
+                        fileSize = f.sizeBytes,
+                        expectedChunkSize = preferences.chunkSizeKb * 1024
+                    )
+                    val offset = cp?.contiguousResumeOffset() ?: 0L
+                    if (offset > 0L) {
+                        resumeOffsetsJson.put(ResumeCheckpoint.keyFor(f.name, f.sizeBytes), offset)
+                    }
+                }
+            }
+
             activeSession = ActiveReceiveSession(
                 sessionId = sessionId,
                 laneAuthToken = cipher.deriveLaneAuthTokenHex(),
@@ -1257,7 +1322,9 @@ class KotlinLanTransferEngine(
                 output,
                 cipher,
                 TransferProtocol.FrameType.TRANSFER_ACCEPT,
-                JSONObject().put("ok", true)
+                JSONObject()
+                    .put("ok", true)
+                    .put("resumeOffsets", resumeOffsetsJson)
             )
 
             if (!isLoopbackConnection) {
@@ -1282,7 +1349,6 @@ class KotlinLanTransferEngine(
                 )
             }
 
-            val receiveDir = FileStorageHelper.getReceiveDirectory(context)
             var telemetryRunning = true
             val receiveStartNanos = System.nanoTime()
             val telemetryJob = if (!isLoopbackConnection) {
@@ -1354,11 +1420,21 @@ class KotlinLanTransferEngine(
                     val expectedSize = headerJson.optLong("size", 0L)
                     val mime = headerJson.optString("mime", "application/octet-stream")
                     val fileLanes = headerJson.optInt("lanes", 1).coerceIn(1, 8)
+                    val headerChunkSize = headerJson.optInt("chunkSize", preferences.chunkSizeKb * 1024)
+                    val headerResumeOffset = headerJson.optLong("resumeOffset", 0L).coerceIn(0L, expectedSize)
 
                     val targetFile = if (!isLoopbackConnection) {
                         FileStorageHelper.createUniqueDestinationFile(receiveDir, fileName)
                     } else null
-                    tempFile = targetFile?.let { File(receiveDir, ".${it.name}.part") }
+                    val checkpoint = if (!isLoopbackConnection && fileLanes > 1 && expectedSize > 0L) {
+                        ResumeCheckpoint.loadIfMatching(receiveDir, fileName, expectedSize, headerChunkSize)
+                            ?: ResumeCheckpoint.createFresh(receiveDir, fileName, expectedSize, headerChunkSize)
+                    } else null
+                    tempFile = checkpoint?.partFile ?: targetFile?.let { File(receiveDir, ".${it.name}.part") }
+
+                    if (headerResumeOffset > 0L) {
+                        activeSession.totalBytesTransferred.addAndGet(headerResumeOffset)
+                    }
 
                     if (!isLoopbackConnection) {
                         _activeTransfer.update {
@@ -1366,7 +1442,7 @@ class KotlinLanTransferEngine(
                                 currentFileIndex = index + 1,
                                 currentFileName = fileName,
                                 fileTotalBytes = expectedSize,
-                                fileBytesTransferred = 0L
+                                fileBytesTransferred = headerResumeOffset
                             )
                         }
                     }
@@ -1374,10 +1450,11 @@ class KotlinLanTransferEngine(
                     if (fileLanes > 1) {
                         var raf: RandomAccessFile? = null
                         var channel: FileChannel? = null
+                        var fileCompleted = false
                         try {
                             if (tempFile != null) {
                                 raf = RandomAccessFile(tempFile, "rw")
-                                if (expectedSize > 0L) {
+                                if (expectedSize > 0L && raf.length() < expectedSize) {
                                     try {
                                         raf.setLength(expectedSize)
                                     } catch (e: IOException) {
@@ -1386,7 +1463,7 @@ class KotlinLanTransferEngine(
                                 }
                                 channel = raf.channel
                             }
-                            activeSession.prepareFile(channel)
+                            activeSession.prepareFile(channel, checkpoint)
 
                             // Wait for FILE_COMPLETE on control channel AND all lane completions
                             val (completeType, completeJson) = TransferProtocol.readEncryptedJson(input, cipher)
@@ -1395,11 +1472,17 @@ class KotlinLanTransferEngine(
                             }
                             activeSession.laneFinishedSignal.values.forEach { it.await() }
                             channel?.force(false)
+                            fileCompleted = true
+                            checkpoint?.delete()
                             val gcmVerified = completeJson.optBoolean("gcmVerified", true)
                             if (!gcmVerified) allVerified = false
-                            lastShaPrefix = "GCM-128-AUTH"
+                            lastShaPrefix = "AEAD-128-AUTH"
                         } finally {
+                            if (!fileCompleted) {
+                                checkpoint?.save()
+                            }
                             activeSession.currentFileChannel = null
+                            activeSession.currentCheckpoint = null
                             activeSession.resetFileReady()
                             try {
                                 channel?.close()
@@ -1522,7 +1605,13 @@ class KotlinLanTransferEngine(
                 )
             }
         } catch (e: Exception) {
-            tempFile?.delete()
+            val hasCheckpoint = tempFile?.let { part ->
+                val metaName = part.name.removeSuffix(".part") + ".cbmmeta"
+                File(part.parentFile, metaName).exists()
+            } ?: false
+            if (!hasCheckpoint) {
+                tempFile?.delete()
+            }
             activeSession?.failAllLanes(e)
             if (!isLoopbackConnection) {
                 Log.w(TAG, "Incoming transfer failed", e)

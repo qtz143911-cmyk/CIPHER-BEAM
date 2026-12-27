@@ -5,15 +5,12 @@ import com.example.core.model.EngineMode
 import com.example.core.model.NativeBridgeStatus
 
 /**
- * Extension bridge prepared for plugging in your existing Rust or C++ transfer engine.
+ * Native C++17 JNI bridge (libcipherbeam_native.so) providing:
+ * - Constant-time RFC 7748 X25519 key exchange
+ * - Zero-copy RFC 8439 ChaCha20-Poly1305 AEAD using GetPrimitiveArrayCritical
  *
- * How to attach your native library later:
- * 1. Rust path: Build with `cargo-ndk` targeting `arm64-v8a` / `armeabi-v7a` / `x86_64`
- *    into `app/src/main/jniLibs/<abi>/libcipherbeam_native.so` (or bind with UniFFI).
- * 2. C++ path: Add `app/src/main/cpp/CMakeLists.txt` and configure `externalNativeBuild`
- *    inside `app/build.gradle.kts`.
- * 3. Export JNI functions matching the suggested signatures below (e.g., X25519 +
- *    ChaCha20-Poly1305, parallel TCP streams, QUIC, or zero-copy sendfile).
+ * Falls back gracefully to Kotlin ECDH P-256 + AES-256-GCM if the native library
+ * is unavailable (e.g. JVM unit tests).
  */
 object NativeBridgeStub {
     const val LIBRARY_NAME = "cipherbeam_native"
@@ -28,12 +25,17 @@ object NativeBridgeStub {
     fun inspectStatus(): NativeBridgeStatus {
         val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"
         return if (isNativeLibraryLoaded) {
+            val engineLabel = try {
+                nativeGetEngineVersion()
+            } catch (_: Throwable) {
+                "lib$LIBRARY_NAME.so"
+            }
             NativeBridgeStatus(
                 libraryLoaded = true,
                 libraryName = "lib$LIBRARY_NAME.so",
                 abi = abi,
                 activeBackend = EngineMode.NATIVE_RUST_CPP_STUB,
-                notes = "Native Rust/C++ library detected. Implement NativeTransferEngine to route transfers through JNI."
+                notes = "Active: $engineLabel · Zero-copy JNI data plane loaded on $abi."
             )
         } else {
             NativeBridgeStatus(
@@ -41,31 +43,51 @@ object NativeBridgeStub {
                 libraryName = "lib$LIBRARY_NAME.so",
                 abi = abi,
                 activeBackend = EngineMode.KOTLIN_PROTOTYPE,
-                notes = "Running verified Kotlin E2EE prototype (ECDH P-256 + AES-256-GCM). Drop lib$LIBRARY_NAME.so into jniLibs/$abi to enable the Rust/C++ data plane."
+                notes = "Native library not loaded; using Kotlin E2EE fallback (ECDH P-256 + AES-256-GCM)."
             )
         }
     }
 
+    @JvmStatic
+    external fun nativeGetEngineVersion(): String
+
+    @JvmStatic
+    external fun nativeX25519PublicKey(privKey: ByteArray): ByteArray
+
+    @JvmStatic
+    external fun nativeX25519SharedSecret(privKey: ByteArray, peerPubKey: ByteArray): ByteArray
+
     /**
-     * Suggested JNI hook signatures for your Rust/C++ engine:
-     *
-     * external fun nativeGetEngineVersion(): String
-     * external fun nativeStartServer(bindPort: Int, socketBufferBytes: Int): Int
-     * external fun nativeSendFileEncrypted(
-     *     host: String,
-     *     port: Int,
-     *     fd: Int,
-     *     fileName: String,
-     *     fileSize: Long,
-     *     chunkSizeBytes: Int,
-     *     callback: NativeProgressCallback
-     * ): Int
-     * external fun nativeCancelSession(sessionId: String)
+     * Encrypts [plainLen] bytes of [plaintext] starting at [plainOffset] into [outBuffer]
+     * starting at [outOffset], appending the 16-byte Poly1305 tag.
+     * Returns ciphertext length (plainLen + 16), or -1 on error.
      */
-    interface NativeProgressCallback {
-        fun onHandshakeVerified(verificationCode: String, cipherSuite: String)
-        fun onProgress(bytesTransferred: Long, totalBytes: Long, bytesPerSecond: Double, etaSeconds: Long)
-        fun onCompleted(sha256Hex: String)
-        fun onError(code: Int, message: String)
-    }
+    @JvmStatic
+    external fun nativeChaCha20Poly1305Seal(
+        key: ByteArray,
+        nonce: ByteArray,
+        aad: ByteArray,
+        plaintext: ByteArray,
+        plainOffset: Int,
+        plainLen: Int,
+        outBuffer: ByteArray,
+        outOffset: Int
+    ): Int
+
+    /**
+     * Verifies the 16-byte Poly1305 tag and decrypts [cipherLen] bytes of [ciphertext]
+     * starting at [cipherOffset] into [outBuffer] starting at [outOffset].
+     * Returns plaintext length (cipherLen - 16), or -1 if authentication fails.
+     */
+    @JvmStatic
+    external fun nativeChaCha20Poly1305Open(
+        key: ByteArray,
+        nonce: ByteArray,
+        aad: ByteArray,
+        ciphertext: ByteArray,
+        cipherOffset: Int,
+        cipherLen: Int,
+        outBuffer: ByteArray,
+        outOffset: Int
+    ): Int
 }

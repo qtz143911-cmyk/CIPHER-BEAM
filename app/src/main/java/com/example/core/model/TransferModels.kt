@@ -42,8 +42,8 @@ enum class EngineMode(val displayName: String, val cipherSuite: String) {
         cipherSuite = "ECDH P-256 · HKDF-SHA256 · AES-256-GCM"
     ),
     NATIVE_RUST_CPP_STUB(
-        displayName = "Rust / C++ Native Bridge (Planned)",
-        cipherSuite = "X25519 · ChaCha20-Poly1305 · QUIC/Zero-Copy"
+        displayName = "C++17 Native Engine (Active)",
+        cipherSuite = "X25519 · HKDF-SHA256 · ChaCha20-Poly1305"
     )
 }
 

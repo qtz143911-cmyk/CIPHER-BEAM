@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.PermMedia
+import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speed
@@ -82,6 +83,7 @@ import com.example.core.model.TransferStatus
 import com.example.core.model.TransferTelemetryFormatter
 import com.example.ui.components.ActiveTransferCard
 import com.example.ui.components.ManualConnectDialog
+import com.example.ui.components.QrPairingDialog
 import com.example.ui.components.SecurityPill
 import com.example.ui.theme.LocalCipherBeamColors
 import com.example.ui.theme.TabularMonoStyle
@@ -112,6 +114,7 @@ fun TransferScreen(
 ) {
     val clipboardManager = LocalClipboardManager.current
     var showManualDialog by remember { mutableStateOf(false) }
+    var showQrDialog by remember { mutableStateOf(false) }
 
     val documentPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -134,6 +137,16 @@ fun TransferScreen(
             defaultPort = activePort,
             onDismiss = { showManualDialog = false },
             onConnect = onManualConnect
+        )
+    }
+
+    if (showQrDialog) {
+        QrPairingDialog(
+            deviceName = preferences.deviceName,
+            localIp = localIpAddress,
+            port = activePort,
+            onDismiss = { showQrDialog = false },
+            onPairPeer = { peer -> onManualConnect(peer.host, peer.port.toString()) }
         )
     }
 
@@ -325,6 +338,16 @@ fun TransferScreen(
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { showQrDialog = true },
+                        modifier = Modifier.testTag("qr_pair_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCode2,
+                            contentDescription = "QR Pairing",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     TextButton(
                         onClick = { showManualDialog = true },
                         modifier = Modifier

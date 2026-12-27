@@ -1,38 +1,62 @@
 package com.example.core.crypto
 
 import android.util.Base64
-import java.nio.ByteBuffer
+import com.example.core.engine.NativeBridgeStub
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+enum class CryptoSuite(val wireId: String, val displayLabel: String) {
+    AES_256_GCM("p256-aes256gcm", "ECDH P-256 · HKDF-SHA256 · AES-256-GCM"),
+    X25519_CHACHA20_POLY1305("x25519-chacha20", "X25519 · HKDF-SHA256 · ChaCha20-Poly1305");
+
+    companion object {
+        fun fromWireId(id: String?): CryptoSuite =
+            entries.firstOrNull { it.wireId == id } ?: AES_256_GCM
+    }
+}
+
 /**
- * End-to-end encryption session using ephemeral ECDH (secp256r1 / P-256),
- * HKDF-SHA256 key derivation, and AES-256-GCM authenticated framing.
+ * End-to-end encryption session supporting:
+ * 1. Native C++17 X25519 + HKDF-SHA256 + ChaCha20-Poly1305 (when libcipherbeam_native.so is loaded)
+ * 2. Fallback ECDH (secp256r1 / P-256) + HKDF-SHA256 + AES-256-GCM
  *
  * Nonce construction: 4-byte direction-scoped base prefix + 8-byte monotonic
- * frame sequence number (96-bit GCM IV). Zero nonce reuse per session key.
- *
- * Optimized for high-throughput bulk streaming:
- * - Zero-allocation reusable nonce/AAD buffers
- * - In-place Cipher.doFinal(..., outBuffer, outOffset) fast path
- * - Independent HKDF-derived keys per parallel TCP data lane
+ * frame sequence number (96-bit AEAD nonce). Zero nonce reuse per session key.
  */
-class EphemeralKeyExchange {
-    private val keyPair: KeyPair = KeyPairGenerator.getInstance("EC").apply {
-        initialize(ECGenParameterSpec("secp256r1"))
-    }.generateKeyPair()
+class EphemeralKeyExchange(
+    val suite: CryptoSuite = if (NativeBridgeStub.isNativeLibraryLoaded) {
+        CryptoSuite.X25519_CHACHA20_POLY1305
+    } else {
+        CryptoSuite.AES_256_GCM
+    }
+) {
+    private val ecKeyPair: KeyPair? = if (suite == CryptoSuite.AES_256_GCM) {
+        KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+    } else null
+
+    private val x25519PrivKey: ByteArray? = if (suite == CryptoSuite.X25519_CHACHA20_POLY1305) {
+        ByteArray(32).also { SecureRandom().nextBytes(it) }
+    } else null
+
+    private val x25519PubKey: ByteArray? = x25519PrivKey?.let {
+        NativeBridgeStub.nativeX25519PublicKey(it)
+    }
 
     val publicKeyBytes: ByteArray
-        get() = keyPair.public.encoded
+        get() = x25519PubKey ?: ecKeyPair!!.public.encoded
 
     val publicKeyBase64: String
         get() = Base64.encodeToString(publicKeyBytes, Base64.NO_WRAP)
@@ -43,13 +67,16 @@ class EphemeralKeyExchange {
         sessionSalt: ByteArray
     ): SessionCipher {
         val peerKeyBytes = Base64.decode(peerPublicKeyBase64, Base64.NO_WRAP)
-        val keyFactory = KeyFactory.getInstance("EC")
-        val peerPublicKey = keyFactory.generatePublic(X509EncodedKeySpec(peerKeyBytes))
-
-        val keyAgreement = KeyAgreement.getInstance("ECDH")
-        keyAgreement.init(keyPair.private)
-        keyAgreement.doPhase(peerPublicKey, true)
-        val sharedSecret = keyAgreement.generateSecret()
+        val sharedSecret = if (suite == CryptoSuite.X25519_CHACHA20_POLY1305) {
+            NativeBridgeStub.nativeX25519SharedSecret(x25519PrivKey!!, peerKeyBytes)
+        } else {
+            val keyFactory = KeyFactory.getInstance("EC")
+            val peerPublicKey = keyFactory.generatePublic(X509EncodedKeySpec(peerKeyBytes))
+            val keyAgreement = KeyAgreement.getInstance("ECDH")
+            keyAgreement.init(ecKeyPair!!.private)
+            keyAgreement.doPhase(peerPublicKey, true)
+            keyAgreement.generateSecret()
+        }
 
         // HKDF-Extract & Expand (RFC 5869) using HMAC-SHA256
         val prk = hkdfExtract(sessionSalt, sharedSecret)
@@ -58,20 +85,20 @@ class EphemeralKeyExchange {
         val initiatorIvPrefix = hkdfExpand(prk, "cipherbeam-c2s-iv".toByteArray(), 4)
         val responderIvPrefix = hkdfExpand(prk, "cipherbeam-s2c-iv".toByteArray(), 4)
 
-        val encryptKey = if (isInitiator) initiatorKey else responderKey
-        val decryptKey = if (isInitiator) responderKey else initiatorKey
+        val encryptKeyBytes = if (isInitiator) initiatorKey else responderKey
+        val decryptKeyBytes = if (isInitiator) responderKey else initiatorKey
         val encryptPrefix = if (isInitiator) initiatorIvPrefix else responderIvPrefix
         val decryptPrefix = if (isInitiator) responderIvPrefix else initiatorIvPrefix
 
-        // Short Authentication String (SAS) computed deterministically from sorted pubkeys + salt
         val sasCode = computeSasCode(publicKeyBytes, peerKeyBytes, sessionSalt)
 
         return SessionCipher(
-            encryptKey = SecretKeySpec(encryptKey, "AES"),
-            decryptKey = SecretKeySpec(decryptKey, "AES"),
+            encryptKeyBytes = encryptKeyBytes,
+            decryptKeyBytes = decryptKeyBytes,
             encryptIvPrefix = encryptPrefix,
             decryptIvPrefix = decryptPrefix,
             verificationCode = sasCode,
+            suite = suite,
             sessionPrk = prk,
             isInitiator = isInitiator
         )
@@ -143,16 +170,23 @@ class EphemeralKeyExchange {
 }
 
 class SessionCipher(
-    private val encryptKey: SecretKeySpec,
-    private val decryptKey: SecretKeySpec,
+    private val encryptKeyBytes: ByteArray,
+    private val decryptKeyBytes: ByteArray,
     private val encryptIvPrefix: ByteArray,
     private val decryptIvPrefix: ByteArray,
     val verificationCode: String,
+    val suite: CryptoSuite = CryptoSuite.AES_256_GCM,
     private val sessionPrk: ByteArray = ByteArray(0),
     private val isInitiator: Boolean = true
 ) {
-    private val encryptCipher = Cipher.getInstance("AES/GCM/NoPadding")
-    private val decryptCipher = Cipher.getInstance("AES/GCM/NoPadding")
+    private val useNativeChaCha =
+        suite == CryptoSuite.X25519_CHACHA20_POLY1305 && NativeBridgeStub.isNativeLibraryLoaded
+
+    private val encryptKeySpec: SecretKeySpec? = if (!useNativeChaCha) SecretKeySpec(encryptKeyBytes, "AES") else null
+    private val decryptKeySpec: SecretKeySpec? = if (!useNativeChaCha) SecretKeySpec(decryptKeyBytes, "AES") else null
+    private val encryptCipher: Cipher? = if (!useNativeChaCha) Cipher.getInstance("AES/GCM/NoPadding") else null
+    private val decryptCipher: Cipher? = if (!useNativeChaCha) Cipher.getInstance("AES/GCM/NoPadding") else null
+
     private var txSequence = 0L
     private var rxExpectedSequence = 0L
 
@@ -162,10 +196,14 @@ class SessionCipher(
     private val txAad = ByteArray(13)
     private val rxAad = ByteArray(13)
 
-    val cipherSuiteLabel: String = "ECDH P-256 · HKDF-SHA256 · AES-256-GCM"
+    val cipherSuiteLabel: String = if (useNativeChaCha) {
+        "X25519 · ChaCha20-Poly1305 (Native C++)"
+    } else {
+        CryptoSuite.AES_256_GCM.displayLabel
+    }
 
     /**
-     * Derives an independent AES-256-GCM cipher for a parallel TCP data lane.
+     * Derives an independent AEAD cipher for a parallel TCP data lane.
      * Each lane gets a unique key and IV prefix from the session PRK so lanes run
      * concurrently with zero lock contention and zero nonce reuse.
      */
@@ -177,20 +215,17 @@ class SessionCipher(
         val s2cIv = EphemeralKeyExchange.hkdfExpand(sessionPrk, "cbm2-lane-$laneIndex-s2c-iv".toByteArray(), 4)
 
         return SessionCipher(
-            encryptKey = SecretKeySpec(if (isInitiator) c2sKey else s2cKey, "AES"),
-            decryptKey = SecretKeySpec(if (isInitiator) s2cKey else c2sKey, "AES"),
+            encryptKeyBytes = if (isInitiator) c2sKey else s2cKey,
+            decryptKeyBytes = if (isInitiator) s2cKey else c2sKey,
             encryptIvPrefix = if (isInitiator) c2sIv else s2cIv,
             decryptIvPrefix = if (isInitiator) s2cIv else c2sIv,
             verificationCode = verificationCode,
+            suite = suite,
             sessionPrk = sessionPrk,
             isInitiator = isInitiator
         )
     }
 
-    /**
-     * Derives a 16-byte authentication token used by parallel TCP data lanes to prove
-     * they belong to the authenticated parent session.
-     */
     fun deriveLaneAuthTokenHex(): String {
         require(sessionPrk.isNotEmpty()) { "Session PRK unavailable" }
         return EphemeralKeyExchange.hkdfExpand(sessionPrk, "cbm2-lane-auth-token".toByteArray(), 16).toHexString()
@@ -204,7 +239,18 @@ class SessionCipher(
         writeLongBE(txAad, 1, seq)
         writeIntBE(txAad, 9, length)
 
-        encryptCipher.init(Cipher.ENCRYPT_MODE, encryptKey, GCMParameterSpec(128, txNonce))
+        if (useNativeChaCha) {
+            val out = ByteArray(length + 16)
+            val written = NativeBridgeStub.nativeChaCha20Poly1305Seal(
+                encryptKeyBytes, txNonce, txAad, plaintext, 0, length, out, 0
+            )
+            if (written != length + 16) {
+                throw SecurityException("Native ChaCha20-Poly1305 seal failed")
+            }
+            return EncryptedFrame(frameType = frameType, sequence = seq, ciphertext = out)
+        }
+
+        encryptCipher!!.init(Cipher.ENCRYPT_MODE, encryptKeySpec!!, GCMParameterSpec(128, txNonce))
         encryptCipher.updateAAD(txAad)
         val ciphertext = encryptCipher.doFinal(plaintext, 0, length)
         return EncryptedFrame(frameType = frameType, sequence = seq, ciphertext = ciphertext)
@@ -229,7 +275,17 @@ class SessionCipher(
         writeLongBE(txAad, 1, seq)
         writeIntBE(txAad, 9, plainLength)
 
-        encryptCipher.init(Cipher.ENCRYPT_MODE, encryptKey, GCMParameterSpec(128, txNonce))
+        if (useNativeChaCha) {
+            val written = NativeBridgeStub.nativeChaCha20Poly1305Seal(
+                encryptKeyBytes, txNonce, txAad, plaintext, plainOffset, plainLength, outBuffer, outOffset
+            )
+            if (written != plainLength + 16) {
+                throw SecurityException("Native ChaCha20-Poly1305 seal failed")
+            }
+            return seq to written
+        }
+
+        encryptCipher!!.init(Cipher.ENCRYPT_MODE, encryptKeySpec!!, GCMParameterSpec(128, txNonce))
         encryptCipher.updateAAD(txAad)
         val cipherLen = encryptCipher.doFinal(plaintext, plainOffset, plainLength, outBuffer, outOffset)
         return seq to cipherLen
@@ -248,7 +304,18 @@ class SessionCipher(
         writeLongBE(rxAad, 1, sequence)
         writeIntBE(rxAad, 9, expectedPlainLen)
 
-        decryptCipher.init(Cipher.DECRYPT_MODE, decryptKey, GCMParameterSpec(128, rxNonce))
+        if (useNativeChaCha) {
+            val out = ByteArray(expectedPlainLen)
+            val read = NativeBridgeStub.nativeChaCha20Poly1305Open(
+                decryptKeyBytes, rxNonce, rxAad, ciphertext, 0, ciphertext.size, out, 0
+            )
+            if (read != expectedPlainLen) {
+                throw AEADBadTagException("ChaCha20-Poly1305 authentication tag mismatch")
+            }
+            return out
+        }
+
+        decryptCipher!!.init(Cipher.DECRYPT_MODE, decryptKeySpec!!, GCMParameterSpec(128, rxNonce))
         decryptCipher.updateAAD(rxAad)
         return decryptCipher.doFinal(ciphertext)
     }
@@ -278,7 +345,17 @@ class SessionCipher(
         writeLongBE(rxAad, 1, sequence)
         writeIntBE(rxAad, 9, expectedPlainLen)
 
-        decryptCipher.init(Cipher.DECRYPT_MODE, decryptKey, GCMParameterSpec(128, rxNonce))
+        if (useNativeChaCha) {
+            val read = NativeBridgeStub.nativeChaCha20Poly1305Open(
+                decryptKeyBytes, rxNonce, rxAad, ciphertext, cipherOffset, cipherLength, outBuffer, outOffset
+            )
+            if (read != expectedPlainLen) {
+                throw AEADBadTagException("ChaCha20-Poly1305 authentication tag mismatch")
+            }
+            return read
+        }
+
+        decryptCipher!!.init(Cipher.DECRYPT_MODE, decryptKeySpec!!, GCMParameterSpec(128, rxNonce))
         decryptCipher.updateAAD(rxAad)
         return decryptCipher.doFinal(ciphertext, cipherOffset, cipherLength, outBuffer, outOffset)
     }
