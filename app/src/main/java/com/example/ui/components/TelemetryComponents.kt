@@ -292,7 +292,7 @@ fun ActiveTransferCard(
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = if (state.status == TransferStatus.COMPLETED) "AVG SPEED" else "LIVE SPEED",
+                        text = if (state.status == TransferStatus.COMPLETED) "AVG SPEED" else "AVERAGE SPEED",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

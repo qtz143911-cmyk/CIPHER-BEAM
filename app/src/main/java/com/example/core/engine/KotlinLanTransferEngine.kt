@@ -419,7 +419,8 @@ class KotlinLanTransferEngine(
             socket.tcpNoDelay = isControl
             socket.trafficClass = 0x08 // IPTOS_THROUGHPUT
             socket.keepAlive = true
-            socket.soTimeout = 60_000
+            // Control socket waits idle while parallel data lanes stream multi-GB files.
+            socket.soTimeout = if (isControl) 0 else 45_000
         } catch (e: Exception) {
             Log.w(TAG, "Socket tuning warning", e)
         }
@@ -548,37 +549,49 @@ class KotlinLanTransferEngine(
 
             // Background telemetry updater so socket writer threads NEVER block on StateFlow/math
             var telemetryRunning = true
+            val transferStartNanos = System.nanoTime()
             val telemetryJob = scope.launch {
-                var lastSampleBytes = 0L
-                var lastSampleTime = transferStart
+                val window = ArrayDeque<Pair<Long, Long>>()
+                window.addLast(transferStartNanos to 0L)
                 while (telemetryRunning && !cancelRequested.get()) {
-                    delay(120L)
-                    val now = System.currentTimeMillis()
+                    delay(200L)
+                    val nowNanos = System.nanoTime()
                     val currentSent = totalSentAtomic.get()
-                    val dtSec = ((now - lastSampleTime).coerceAtLeast(1L)) / 1000.0
-                    val dBytes = currentSent - lastSampleBytes
-                    if (dBytes >= 0L) {
-                        val instantBps = dBytes / dtSec
-                        emaBps = if (emaBps <= 0.0) instantBps else (emaBps * 0.65 + instantBps * 0.35)
-                        peakBps = maxOf(peakBps, instantBps)
-                        lastSampleTime = now
-                        lastSampleBytes = currentSent
+                    val totalElapsedSec = ((nowNanos - transferStartNanos).coerceAtLeast(1L)) / 1_000_000_000.0
+                    val avgBps = currentSent / totalElapsedSec
 
-                        if (speedSamples.size >= 32) speedSamples.removeFirst()
-                        speedSamples.addLast(emaBps.toFloat())
+                    window.addLast(nowNanos to currentSent)
+                    while (window.size > 2 && (nowNanos - window.first().first) > 1_200_000_000L) {
+                        window.removeFirst()
+                    }
+                    val oldest = window.first()
+                    val windowDtSec = (nowNanos - oldest.first) / 1_000_000_000.0
+                    val windowBps = if (windowDtSec >= 0.4) {
+                        ((currentSent - oldest.second).coerceAtLeast(0L)) / windowDtSec
+                    } else {
+                        avgBps
+                    }
+                    if (totalElapsedSec >= 1.5 && windowDtSec >= 0.8) {
+                        peakBps = maxOf(peakBps, windowBps)
+                    } else if (totalElapsedSec >= 1.5) {
+                        peakBps = maxOf(peakBps, avgBps)
+                    }
+                    emaBps = avgBps
 
-                        val remainingTotal = (grandTotalBytes - currentSent).coerceAtLeast(0L)
-                        val eta = if (emaBps > 1.0) (remainingTotal / emaBps).toLong() else null
-                        _activeTransfer.update {
-                            it.copy(
-                                totalBytesTransferred = currentSent,
-                                bytesPerSecond = emaBps,
-                                peakBytesPerSecond = peakBps,
-                                etaSeconds = eta,
-                                elapsedMillis = now - transferStart,
-                                speedSamples = speedSamples.toList()
-                            )
-                        }
+                    if (speedSamples.size >= 32) speedSamples.removeFirst()
+                    speedSamples.addLast(windowBps.toFloat())
+
+                    val remainingTotal = (grandTotalBytes - currentSent).coerceAtLeast(0L)
+                    val eta = if (avgBps > 1.0) (remainingTotal / avgBps).toLong() else null
+                    _activeTransfer.update {
+                        it.copy(
+                            totalBytesTransferred = currentSent,
+                            bytesPerSecond = avgBps,
+                            peakBytesPerSecond = peakBps,
+                            etaSeconds = eta,
+                            elapsedMillis = (totalElapsedSec * 1000.0).toLong(),
+                            speedSamples = speedSamples.toList()
+                        )
                     }
                 }
             }
@@ -853,7 +866,7 @@ class KotlinLanTransferEngine(
                     try {
                         tuneBulkSocket(laneSocket, bufferBytes, isControl = false)
                         laneSocket.connect(InetSocketAddress(peer.host, peer.port), 10_000)
-                        val laneOut = DataOutputStream(BufferedOutputStream(laneSocket.getOutputStream(), 512 * 1024))
+                        val laneOut = DataOutputStream(laneSocket.getOutputStream())
 
                         val laneHello = JSONObject()
                             .put("sessionId", sessionId)
@@ -1035,7 +1048,7 @@ class KotlinLanTransferEngine(
         val bufferBytes = (preferences.socketBufferKb * 1024).coerceIn(256 * 1024, 8 * 1024 * 1024)
         try {
             tuneBulkSocket(socket, bufferBytes, isControl = true)
-            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
+            val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 1024 * 1024))
             val (helloType, helloJson) = TransferProtocol.readPlainHandshake(input)
 
             when (helloType) {
@@ -1102,14 +1115,12 @@ class KotlinLanTransferEngine(
                         val dataLen = plainLen - TransferProtocol.STRIPE_OFFSET_BYTES
                         val channel = session.currentFileChannel
                         if (channel != null && dataLen > 0) {
-                            synchronized(writeByteBuf) {
-                                var written = 0
-                                while (written < dataLen) {
-                                    writeByteBuf.clear()
-                                    writeByteBuf.position(TransferProtocol.STRIPE_OFFSET_BYTES + written)
-                                    writeByteBuf.limit(TransferProtocol.STRIPE_OFFSET_BYTES + dataLen)
-                                    written += channel.write(writeByteBuf, fileOffset + written)
-                                }
+                            var written = 0
+                            while (written < dataLen) {
+                                writeByteBuf.clear()
+                                writeByteBuf.position(TransferProtocol.STRIPE_OFFSET_BYTES + written)
+                                writeByteBuf.limit(TransferProtocol.STRIPE_OFFSET_BYTES + dataLen)
+                                written += channel.write(writeByteBuf, fileOffset + written)
                             }
                         }
                         session.currentFileBytes.addAndGet(dataLen.toLong())
@@ -1273,38 +1284,60 @@ class KotlinLanTransferEngine(
 
             val receiveDir = FileStorageHelper.getReceiveDirectory(context)
             var telemetryRunning = true
+            val receiveStartNanos = System.nanoTime()
             val telemetryJob = if (!isLoopbackConnection) {
                 scope.launch {
-                    var lastSampleTime = System.currentTimeMillis()
-                    var lastSampleBytes = 0L
+                    val window = ArrayDeque<Pair<Long, Long>>()
+                    window.addLast(receiveStartNanos to 0L)
+                    var lastProgressBytes = 0L
+                    var lastProgressNanos = receiveStartNanos
                     while (telemetryRunning) {
-                        delay(120L)
-                        val now = System.currentTimeMillis()
+                        delay(200L)
+                        val nowNanos = System.nanoTime()
                         val totalReceived = activeSession.totalBytesTransferred.get()
-                        val dtSec = ((now - lastSampleTime).coerceAtLeast(1L)) / 1000.0
-                        val dBytes = totalReceived - lastSampleBytes
-                        if (dBytes >= 0L) {
-                            val instantBps = dBytes / dtSec
-                            emaBps = if (emaBps <= 0.0) instantBps else (emaBps * 0.65 + instantBps * 0.35)
-                            peakBps = maxOf(peakBps, instantBps)
-                            lastSampleTime = now
-                            lastSampleBytes = totalReceived
+                        if (totalReceived > lastProgressBytes) {
+                            lastProgressBytes = totalReceived
+                            lastProgressNanos = nowNanos
+                        } else if ((nowNanos - lastProgressNanos) > 45_000_000_000L) {
+                            activeSession.failAllLanes(IOException("Transfer stalled for 45s with no incoming data."))
+                            break
+                        }
 
-                            if (speedSamples.size >= 32) speedSamples.removeFirst()
-                            speedSamples.addLast(emaBps.toFloat())
+                        val totalElapsedSec = ((nowNanos - receiveStartNanos).coerceAtLeast(1L)) / 1_000_000_000.0
+                        val avgBps = totalReceived / totalElapsedSec
 
-                            val remaining = (grandTotalBytes - totalReceived).coerceAtLeast(0L)
-                            val eta = if (emaBps > 1.0) (remaining / emaBps).toLong() else null
-                            _activeTransfer.update {
-                                it.copy(
-                                    totalBytesTransferred = totalReceived,
-                                    bytesPerSecond = emaBps,
-                                    peakBytesPerSecond = peakBps,
-                                    etaSeconds = eta,
-                                    elapsedMillis = now - startTime,
-                                    speedSamples = speedSamples.toList()
-                                )
-                            }
+                        window.addLast(nowNanos to totalReceived)
+                        while (window.size > 2 && (nowNanos - window.first().first) > 1_200_000_000L) {
+                            window.removeFirst()
+                        }
+                        val oldest = window.first()
+                        val windowDtSec = (nowNanos - oldest.first) / 1_000_000_000.0
+                        val windowBps = if (windowDtSec >= 0.4) {
+                            ((totalReceived - oldest.second).coerceAtLeast(0L)) / windowDtSec
+                        } else {
+                            avgBps
+                        }
+                        if (totalElapsedSec >= 1.5 && windowDtSec >= 0.8) {
+                            peakBps = maxOf(peakBps, windowBps)
+                        } else if (totalElapsedSec >= 1.5) {
+                            peakBps = maxOf(peakBps, avgBps)
+                        }
+                        emaBps = avgBps
+
+                        if (speedSamples.size >= 32) speedSamples.removeFirst()
+                        speedSamples.addLast(windowBps.toFloat())
+
+                        val remaining = (grandTotalBytes - totalReceived).coerceAtLeast(0L)
+                        val eta = if (avgBps > 1.0) (remaining / avgBps).toLong() else null
+                        _activeTransfer.update {
+                            it.copy(
+                                totalBytesTransferred = totalReceived,
+                                bytesPerSecond = avgBps,
+                                peakBytesPerSecond = peakBps,
+                                etaSeconds = eta,
+                                elapsedMillis = (totalElapsedSec * 1000.0).toLong(),
+                                speedSamples = speedSamples.toList()
+                            )
                         }
                     }
                 }
@@ -1345,7 +1378,11 @@ class KotlinLanTransferEngine(
                             if (tempFile != null) {
                                 raf = RandomAccessFile(tempFile, "rw")
                                 if (expectedSize > 0L) {
-                                    raf.setLength(expectedSize)
+                                    try {
+                                        raf.setLength(expectedSize)
+                                    } catch (e: IOException) {
+                                        Log.w(TAG, "Skipping pre-allocation for $fileName", e)
+                                    }
                                 }
                                 channel = raf.channel
                             }
