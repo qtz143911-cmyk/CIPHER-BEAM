@@ -51,7 +51,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.core.model.TransferTelemetryFormatter
 import com.example.core.network.WifiDirectManager
+import com.example.core.service.TransferForegroundService
 import com.example.ui.MainDestination
 import com.example.ui.MainViewModel
 import com.example.ui.components.IncomingTransferDialog
@@ -168,6 +170,29 @@ private fun CipherBeamRoot(
             viewModel.postMessage("Paired via QR: ${peer.name} (${peer.endpoint})")
         }
         onDeepLinkConsumed()
+    }
+
+    LaunchedEffect(
+        activeTransfer.isActive,
+        activeTransfer.currentFileName,
+        (activeTransfer.overallProgress * 100).toInt()
+    ) {
+        if (activeTransfer.isActive) {
+            val pct = (activeTransfer.overallProgress * 100).toInt().coerceIn(0, 100)
+            val speedText = TransferTelemetryFormatter.formatSpeedCompact(
+                activeTransfer.bytesPerSecond,
+                preferences.speedUnit
+            )
+            val title = if (activeTransfer.currentFileName.isNotBlank()) {
+                "${activeTransfer.currentFileName} ($pct%)"
+            } else {
+                "CipherBeam Transfer Active"
+            }
+            val content = "$speedText · ${activeTransfer.peerName}"
+            TransferForegroundService.startOrUpdate(context, title, content, pct)
+        } else {
+            TransferForegroundService.stop(context)
+        }
     }
 
     LaunchedEffect(snackbarMessage) {

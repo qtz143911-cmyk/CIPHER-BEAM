@@ -1214,7 +1214,7 @@ class KotlinLanTransferEngine(
                 (remoteIp == "127.0.0.1" || remoteIp == "::1")
             val clientLanes = clientHello.optInt("parallelLanes", 1)
             val negotiatedLanes = minOf(clientLanes, preferences.parallelLanes).coerceIn(1, 8)
-            val clientCrypto = CryptoSuite.fromWireId(clientHello.optString("crypto", null))
+            val clientCrypto = CryptoSuite.fromWireId(clientHello.optString("crypto", ""))
             val chosenSuite = if (
                 clientCrypto == CryptoSuite.X25519_CHACHA20_POLY1305 &&
                 NativeBridgeStub.isNativeLibraryLoaded
